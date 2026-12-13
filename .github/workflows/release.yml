@@ -52,7 +52,7 @@ jobs:
             type: windows
             arch: x64
             targets: --win nsis portable
-          - runner: macos-14
+          - runner: macos-15
             type: macos
             arch: arm64
             targets: --mac dmg zip --arm64
