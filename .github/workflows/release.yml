@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check_version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read app version
+        id: version
+        run: echo "version=$(node -p "require('./apps/studio/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match apps/studio/package.json version ${VERSION}"
+            exit 1
+          fi
+
+  build:
+    needs: check_version
+    runs-on: ${{ matrix.os.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - runner: ubuntu-22.04
+            type: linux
+            arch: x64
+            targets: --linux AppImage deb
+          - runner: windows-2022
+            type: windows
+            arch: x64
+            targets: --win nsis portable
+          - runner: macos-14
+            type: macos
+            arch: arm64
+            targets: --mac dmg zip --arm64
+          - runner: macos-15-intel
+            type: macos
+            arch: x64
+            targets: --mac dmg zip --x64
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install ODBC build dependencies (linux)
+        if: matrix.os.type == 'linux'
+        run: bash ./.github/scripts/linux-install-odbc-deps.sh
+
+      - name: Install ODBC build dependencies (macos)
+        if: matrix.os.type == 'macos'
+        run: bash ./.github/scripts/macos-install-odbc-deps.sh
+
+      - name: Add msbuild to PATH
+        if: matrix.os.type == 'windows'
+        uses: microsoft/setup-msbuild@v3
+
+      - name: yarn install
+        uses: nick-fields/retry@v4
+        with:
+          timeout_minutes: 20
+          max_attempts: 3
+          command: yarn install --frozen-lockfile --network-timeout 100000
+        env:
+          npm_config_node_gyp: ${{ github.workspace }}${{ runner.os == 'Windows' && '\node_modules\node-gyp\bin\node-gyp.js' || '/node_modules/node-gyp/bin/node-gyp.js' }}
+
+      - name: Verify msnodesqlv8 native build
+        run: node -e "require('msnodesqlv8')"
+
+      - name: Configure macOS signing
+        if: matrix.os.type == 'macos'
+        env:
+          MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$MAC_CERT_P12_BASE64" ]; then
+            echo "$MAC_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/mac-cert.p12"
+            {
+              echo "CSC_LINK=$RUNNER_TEMP/mac-cert.p12"
+              echo "CSC_KEY_PASSWORD=$MAC_CERT_PASSWORD"
+              echo "APPLE_ID=$APPLE_ID"
+              echo "APPLE_APP_SPECIFIC_PASSWORD=$APPLE_APP_SPECIFIC_PASSWORD"
+              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::MAC_CERT_P12_BASE64 not set, building an unsigned macOS app"
+            echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        shell: bash
+        run: yarn electron:build ${{ matrix.os.targets }} --publish never
+
+      - name: Collect release files
+        shell: bash
+        run: |
+          mkdir -p release
+          cd apps/studio/dist_electron
+          for f in *.AppImage *.deb *.exe *.dmg *.zip *.blockmap latest*.yml; do
+            [ -f "$f" ] || continue
+            cp "$f" "../../../release/${f// /-}"
+          done
+          if [ -f ../../../release/latest-mac.yml ]; then
+            mv ../../../release/latest-mac.yml "../../../release/latest-mac-${{ matrix.os.arch }}.yml"
+          fi
+          ls -la ../../../release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os.type }}-${{ matrix.os.arch }}
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    needs: [check_version, build]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Merge macOS update manifests
+        working-directory: release
+        run: |
+          npm install --no-save --silent js-yaml
+          node -e "
+            const fs = require('fs');
+            const yaml = require('js-yaml');
+            const arm = yaml.load(fs.readFileSync('latest-mac-arm64.yml', 'utf8'));
+            const x64 = yaml.load(fs.readFileSync('latest-mac-x64.yml', 'utf8'));
+            const merged = { ...x64, files: [...x64.files, ...arm.files] };
+            fs.writeFileSync('latest-mac.yml', yaml.dump(merged, { lineWidth: -1 }));
+          "
+          rm latest-mac-arm64.yml latest-mac-x64.yml
+          rm -rf node_modules package.json package-lock.json
+          ls -la
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --draft --generate-notes --title "Supersede Studio ${{ needs.check_version.outputs.version }}"
+          gh release upload "$GITHUB_REF_NAME" release/* --clobber

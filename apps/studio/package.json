@@ -1,6 +1,6 @@
 {
   "name": "supersede-studio",
-  "version": "6.1.2",
+  "version": "0.1.0",
   "private": true,
   "desktopName": "supersede-studio.desktop",
   "description": "An easy-to use SQL query editor and database UI for Mac, Windows, and Linux",
@@ -226,7 +226,7 @@
     "> 1%",
     "last 2 versions"
   ],
-  "repository": "git@github.com:thePeras/supersede-studio.git",
+  "repository": "git@github.com:thePeras/supersedure-studio.git",
   "resolutions": {
     "cpu-features": "file:./.yarn/packages/empty-package"
   }
