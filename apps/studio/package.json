@@ -226,7 +226,7 @@
     "> 1%",
     "last 2 versions"
   ],
-  "repository": "git@github.com:thePeras/supersedure-studio.git",
+  "repository": "git@github.com:thePeras/Supersede-Studio.git",
   "resolutions": {
     "cpu-features": "file:./.yarn/packages/empty-package"
   }
