@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { classifyQuery, classifyRedis, identifierDialectFor, stripSqlLiterals } from '@/lib/agent/classify'
+import { classifyQuery, classifyRedis, parserDialectFor } from '@/lib/agent/classify'
 
 describe('classifyQuery', () => {
   it.each([
@@ -12,8 +12,8 @@ describe('classifyQuery', () => {
     ['select * from users where note = \'please delete me\'', 'postgresql'],
     ['-- delete from users\nselect 1', 'postgresql'],
     ['select updated_at, created_by from t', 'postgresql'],
-  ] as const)('treats %s as a read', (sql, type) => {
-    expect(classifyQuery(sql, type).kind).toBe('read')
+  ] as const)('treats %s as a read', async (sql, type) => {
+    expect((await classifyQuery(sql, type)).kind).toBe('read')
   })
 
   it.each([
@@ -32,16 +32,16 @@ describe('classifyQuery', () => {
     ['pragma journal_mode = wal', 'sqlite'],
     ['', 'postgresql'],
     ['   ', 'postgresql'],
-  ] as const)('treats %s as a write', (sql, type) => {
-    expect(classifyQuery(sql, type).kind).toBe('write')
+  ] as const)('treats %s as a write', async (sql, type) => {
+    expect((await classifyQuery(sql, type)).kind).toBe('write')
   })
 
-  it('counts statements', () => {
-    expect(classifyQuery('select 1; select 2', 'postgresql').statements).toBe(2)
+  it('counts statements', async () => {
+    expect((await classifyQuery('select 1; select 2', 'postgresql')).statements).toBe(2)
   })
 
-  it('explains why a query is a write', () => {
-    expect(classifyQuery('delete from users', 'postgresql').reason).toMatch(/DELETE/)
+  it('explains why a query is a write', async () => {
+    expect((await classifyQuery('delete from users', 'postgresql')).reason).toMatch(/DELETE/)
   })
 })
 
@@ -67,20 +67,20 @@ describe('write categories', () => {
     ['with gone as (delete from users returning *) select * from gone', 'postgresql', ['delete']],
     ['select * from users into outfile \'/tmp/x\'', 'mysql', ['other']],
     ['', 'postgresql', ['other']],
-  ] as const)('%s → %j', (sql, type, categories) => {
-    const result = classifyQuery(sql, type)
+  ] as const)('%s → %j', async (sql, type, categories) => {
+    const result = await classifyQuery(sql, type)
     expect(result.kind).toBe('write')
     expect([...result.categories].sort()).toEqual([...categories].sort())
   })
 
-  it('collects every category in a batch', () => {
-    const result = classifyQuery("insert into a values (1); delete from b; select 1", 'postgresql')
+  it('collects every category in a batch', async () => {
+    const result = await classifyQuery("insert into a values (1); delete from b; select 1", 'postgresql')
     expect([...result.categories].sort()).toEqual(['create', 'delete'])
     expect(result.statements).toBe(3)
   })
 
-  it('has no categories for reads', () => {
-    expect(classifyQuery('select 1', 'postgresql')).toMatchObject({ kind: 'read', categories: [] })
+  it('has no categories for reads', async () => {
+    expect((await classifyQuery('select 1', 'postgresql'))).toMatchObject({ kind: 'read', categories: [] })
   })
 })
 
@@ -118,23 +118,26 @@ describe('classifyRedis', () => {
     expect(classifyRedis('GET a').categories).toEqual(['other'])
   })
 
-  it('routes redis connections to the redis classifier', () => {
-    expect(classifyQuery('GET a', 'redis', { redisCommandAccess: access }).kind).toBe('read')
+  it('routes redis connections to the redis classifier', async () => {
+    expect((await classifyQuery('GET a', 'redis', { redisCommandAccess: access })).kind).toBe('read')
   })
 })
 
-describe('identifierDialectFor', () => {
+describe('parserDialectFor', () => {
   it.each([
-    ['postgresql', 'psql'],
-    ['cockroachdb', 'psql'],
-    ['redshift', 'psql'],
+    ['postgresql', 'postgresql'],
+    ['cockroachdb', 'postgresql'],
+    ['greengage', 'postgresql'],
+    ['redshift', 'redshift'],
     ['mariadb', 'mysql'],
     ['tidb', 'mysql'],
+    ['starrocks', 'mysql'],
     ['sqlite', 'sqlite'],
+    ['bedrock', 'sqlite'],
     ['sqlserver', 'mssql'],
     ['bigquery', 'bigquery'],
   ] as const)('maps %s to %s', (type, dialect) => {
-    expect(identifierDialectFor(type)).toBe(dialect)
+    expect(parserDialectFor(type)).toBe(dialect)
   })
 })
 
@@ -143,18 +146,18 @@ describe('literal bypasses', () => {
     ["with i as (insert into a values (1) returning 1), j as (select '\\'), d as (delete from t returning 1) select 1", 'postgresql', 'delete'],
     ['with j as (select 1 # 2), d as (delete from t returning 1) select 1', 'postgresql', 'delete'],
     ['with j as (select "a\\"), d as (delete from t returning 1) select 1', 'postgresql', 'delete'],
-    ['with j as (select a$$b), d as (delete from t returning 1) select 1', 'postgresql', 'other'],
-    ["with j as (select e'\\''), d as (update t set x = 1 returning 1) select 1", 'postgresql', 'other'],
+    ['with j as (select a$$b), d as (delete from t returning 1) select 1', 'postgresql', 'delete'],
+    ["with j as (select e'\\''), d as (update t set x = 1 returning 1) select 1", 'postgresql', 'update'],
     ['select 1; /* /* */ delete from t', 'mysql', 'delete'],
-    ['select 1; /*! delete from t */', 'mysql', 'other'],
+    ['select 1; /*! delete from t */', 'mysql', 'delete'],
     ['select 1 /*M! , (delete) */', 'mariadb', 'other'],
     ["select 'unterminated", 'postgresql', 'other'],
     ["select set_config('default_transaction_read_only', 'off', false)", 'postgresql', 'other'],
     ["SELECT pg_catalog.SET_CONFIG('default_transaction_read_only', 'off', false)", 'postgresql', 'other'],
     ["select \"set_config\"('default_transaction_read_only', 'off', false)", 'postgresql', 'other'],
     ["select * from (select set_config('x.y', '1', true)) s", 'postgresql', 'other'],
-  ] as const)('classifies %s as a write', (sql, type, category) => {
-    const result = classifyQuery(sql, type)
+  ] as const)('classifies %s as a write', async (sql, type, category) => {
+    const result = await classifyQuery(sql, type)
     expect(result.kind).toBe('write')
     expect(result.categories).toContain(category)
   })
@@ -167,16 +170,94 @@ describe('literal bypasses', () => {
     ['select 1 # delete', 'mysql'],
     ['select `delete` from t', 'mysql'],
     ['select 1 /* /* delete */ */', 'postgresql'],
-  ] as const)('keeps %s a read', (sql, type) => {
-    expect(classifyQuery(sql, type).kind).toBe('read')
+  ] as const)('keeps %s a read', async (sql, type) => {
+    expect((await classifyQuery(sql, type)).kind).toBe('read')
   })
 })
 
-describe('stripSqlLiterals', () => {
-  it('removes strings, comments and dollar-quoted bodies', () => {
-    const stripped = stripSqlLiterals("select 'delete' /* drop */ , $$ update $$ -- insert\n from t", 'psql')
-    expect(stripped).not.toMatch(/delete|drop|update|insert/)
-    expect(stripped).toMatch(/select/)
-    expect(stripped).toMatch(/from t/)
+describe('hidden writes', () => {
+  it.each([
+    ['select my_func_that_deletes()', 'postgresql'],
+    ["select nextval('s')", 'postgresql'],
+    ["select setval('s', 1)", 'postgresql'],
+    ['select pg_terminate_backend(123)', 'postgresql'],
+    ['select lo_unlink(1)', 'postgresql'],
+    ["select dblink_exec('x', 'delete from t')", 'postgresql'],
+    ['select * from users where id = audit.log_and_delete(id)', 'postgresql'],
+    ["select * from my_tvf(1)", 'postgresql'],
+    ["select * from generate_series(1, 3) g, lateral wipe(g) x", 'postgresql'],
+    ["select \"COUNT\"(*) from t", 'postgresql'],
+    ["select get_lock('x', 10)", 'mysql'],
+    ["select load_file('/etc/passwd')", 'mysql'],
+    ['select dbo.side_effect(1)', 'sqlserver'],
+    ["select * from openrowset('a', 'b', 'c')", 'sqlserver'],
+    ['select my_udf(x) from `p.d.t`', 'bigquery'],
+    ["select load_extension('x')", 'sqlite'],
+    ['select pg_terminate_backend(pid) from stv_sessions', 'redshift'],
+    ['select a from t for update', 'postgresql'],
+  ] as const)('treats %s as other', async (sql, type) => {
+    const result = await classifyQuery(sql, type)
+    expect(result.kind).toBe('write')
+    expect(result.categories).toEqual(['other'])
+  })
+
+  it('names the unknown function in the reason', async () => {
+    expect((await classifyQuery('select purge_all()', 'postgresql')).reason).toMatch(/purge_all\(\)/)
+  })
+
+  it.each([
+    ['set default_transaction_read_only = off', 'postgresql'],
+    ['set session characteristics as transaction read write', 'postgresql'],
+    ['set session transaction read write', 'mysql'],
+    ['start transaction read write', 'mysql'],
+    ['select 1; set default_transaction_read_only = off', 'postgresql'],
+  ] as const)('treats read-only switches like %s as other', async (sql, type) => {
+    expect((await classifyQuery(sql, type)).categories).toContain('other')
+  })
+
+  it.each([
+    ['explain delete from users', 'postgresql'],
+    ["select count(*), max(a), coalesce(b, 'x'), date_trunc('day', ts), now() from t group by 1", 'postgresql'],
+    ["select j->>'a', arr[1], x::int, pg_size_pretty(pg_total_relation_size('t')) from t", 'postgresql'],
+    ['select * from generate_series(1, 3)', 'postgresql'],
+    ["select * from t, jsonb_array_elements(t.data) e", 'postgresql'],
+    ['select pg_catalog.format_type(atttypid, atttypmod) from pg_attribute', 'postgresql'],
+    ['select current_date, current_user', 'postgresql'],
+    ['select row_number() over (partition by a order by b) from t', 'postgresql'],
+    ["select group_concat(a), ifnull(b, 0), date_format(c, '%Y') from t", 'mysql'],
+    ['select top 10 [a], isnull(b, 0), getdate() from dbo.t with (nolock)', 'sqlserver'],
+    ["select * from `p.d.t` where _partitiontime > timestamp('2020-01-01') and safe.parse_date('%Y', y) is not null", 'bigquery'],
+    ["select strftime('%Y', ts), json_extract(j, '$.a') from t", 'sqlite'],
+    ["select * from pragma_table_info('t')", 'sqlite'],
+    ['values (1), (2)', 'postgresql'],
+  ] as const)('keeps %s a read', async (sql, type) => {
+    expect((await classifyQuery(sql, type)).kind).toBe('read')
+  })
+})
+
+describe('statement types', () => {
+  it.each([
+    ['rename table a to b', 'mysql', ['schema']],
+    ['comment on table t is \'x\'', 'postgresql', ['schema']],
+    ['insert or replace into t values (1)', 'sqlite', ['create', 'update']],
+    ["insert into t values (1) on conflict do nothing", 'postgresql', ['create']],
+    ['exec sp_who', 'sqlserver', ['other']],
+    ['call do_stuff()', 'postgresql', ['other']],
+    ['copy t to stdout', 'postgresql', ['other']],
+    ['merge d.t T using d.s S on T.id = S.id when matched then delete', 'bigquery', ['create', 'update', 'delete']],
+    ['select * into new_t from t', 'sqlserver', ['schema']],
+    ['insert into t with d as (delete from s returning *) select * from d', 'postgresql', ['create', 'delete']],
+    ['create table x as select * from t', 'postgresql', ['schema']],
+  ] as const)('%s → %j', async (sql, type, categories) => {
+    const result = await classifyQuery(sql, type)
+    expect([...result.categories].sort()).toEqual([...categories].sort())
+  })
+
+  it('fails closed on SQL the parser does not understand', async () => {
+    expect(await classifyQuery('do $$ begin delete from t; end $$', 'postgresql')).toMatchObject({ kind: 'write', categories: ['other'] })
+  })
+
+  it('fails closed on comment-only input', async () => {
+    expect((await classifyQuery('/* nothing */', 'postgresql')).categories).toEqual(['other'])
   })
 })

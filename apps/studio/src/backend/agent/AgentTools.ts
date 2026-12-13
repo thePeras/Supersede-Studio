@@ -111,7 +111,7 @@ export class AgentTools {
     const config = await this.resolveConnection(ctx, 'run_query', input, input.query)
     const database = await this.resolveDatabase(ctx, 'run_query', input, config, input.database, input.query)
     const rules = effectiveRules(config)
-    const classification = this.classify(config, input.query)
+    const classification = await this.classify(config, input.query)
     const { decision: policy, blocked } = decide(rules, classification.categories)
     const base = {
       session: ctx.session, tool: 'run_query', input, connectionId: config.id, connectionName: config.name,
@@ -169,7 +169,7 @@ export class AgentTools {
     }
   }
 
-  classify(config: SavedConnection, query: string): Classification {
+  classify(config: SavedConnection, query: string): Promise<Classification> {
     return classifyQuery(query, config.connectionType, { redisCommandAccess })
   }
 

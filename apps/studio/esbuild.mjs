@@ -29,6 +29,7 @@ const externals = ['better-sqlite3', 'sqlite3',
         '@electron/remote', "@google-cloud/bigquery",
         'pg-query-stream', 'electron',
         'ws', 'kerberos', 'msnodesqlv8',
+        '@guanmingchiu/sqlparser-ts',
         // knex statically requires its oracledb dialect. The driver isn't
         // installed and the app never selects that dialect, so leave the
         // require unresolved rather than failing the bundle.
