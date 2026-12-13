@@ -1,8 +1,7 @@
-import { Dialect as IdentifierDialect } from 'sql-query-identifier'
-import { IdentifyResult } from 'sql-query-identifier/lib/defines'
-import { safelyIdentify } from '@/lib/db/sql_tools'
+import { init as initParser, parseWithComments } from '@guanmingchiu/sqlparser-ts'
 import type { ConnectionType } from '@/lib/db/types'
 import type { QueryKind, WriteCategory } from './types'
+import { SAFE_FUNCTIONS, SYSTEM_SCHEMAS } from './safeFunctions'
 
 export interface Classification {
   kind: QueryKind
@@ -15,15 +14,16 @@ export type RedisCommandAccess = 'read' | 'write' | 'unknown'
 
 export type RedisLineCheck = (line: string) => RedisCommandAccess
 
-const READ_EXECUTION_TYPES = ['LISTING', 'INFORMATION']
+export type ParserDialect = 'postgresql' | 'redshift' | 'mysql' | 'sqlite' | 'mssql' | 'bigquery' | 'generic'
 
-export function identifierDialectFor(connectionType: ConnectionType): IdentifierDialect {
+export function parserDialectFor(connectionType: ConnectionType): ParserDialect {
   switch (connectionType) {
     case 'postgresql':
     case 'cockroachdb':
     case 'greengage':
+      return 'postgresql'
     case 'redshift':
-      return 'psql'
+      return 'redshift'
     case 'mysql':
     case 'mariadb':
     case 'tidb':
@@ -41,224 +41,149 @@ export function identifierDialectFor(connectionType: ConnectionType): Identifier
   }
 }
 
-interface LexRules {
-  backslashEscapes: boolean
-  hashComments: boolean
-  dashNeedsSpace: boolean
-  backticks: boolean
-  dollarQuotes: boolean
-  nestedComments: boolean
-  escapeStringPrefix: boolean
-  tripleQuotes: boolean
-  executableComments: boolean
-}
-
-function lexRules(dialect: IdentifierDialect): LexRules {
-  const base: LexRules = {
-    backslashEscapes: false,
-    hashComments: false,
-    dashNeedsSpace: false,
-    backticks: false,
-    dollarQuotes: false,
-    nestedComments: false,
-    escapeStringPrefix: false,
-    tripleQuotes: false,
-    executableComments: false,
-  }
-  switch (dialect) {
-    case 'psql':
-      return { ...base, dollarQuotes: true, nestedComments: true, escapeStringPrefix: true }
-    case 'mysql':
-      return { ...base, backslashEscapes: true, hashComments: true, dashNeedsSpace: true, backticks: true, executableComments: true }
-    case 'bigquery':
-      return { ...base, backslashEscapes: true, hashComments: true, backticks: true, tripleQuotes: true }
-    case 'sqlite':
-      return { ...base, backticks: true }
-    default:
-      return base
-  }
-}
-
-export interface SqlScan {
-  text: string
-  complete: boolean
-  executableComment: boolean
-}
-
-export function scanSql(sql: string, dialect: IdentifierDialect = 'generic'): SqlScan {
-  const rules = lexRules(dialect)
-  let out = ''
-  let complete = true
-  let executableComment = false
-  let i = 0
-  const lineEnd = (from: number) => {
-    const end = sql.indexOf('\n', from)
-    return end === -1 ? sql.length : end
-  }
-  while (i < sql.length) {
-    const ch = sql[i]
-    const next = sql[i + 1]
-    const prev = sql[i - 1] ?? ''
-    if (ch === '-' && next === '-' && (!rules.dashNeedsSpace || i + 2 >= sql.length || /\s/.test(sql[i + 2]))) {
-      i = lineEnd(i)
-      out += ' '
-      continue
-    }
-    if (rules.hashComments && ch === '#') {
-      i = lineEnd(i)
-      out += ' '
-      continue
-    }
-    if (ch === '/' && next === '*') {
-      if (rules.executableComments && (sql[i + 2] === '!' || (sql[i + 2] === 'M' && sql[i + 3] === '!'))) {
-        executableComment = true
-      }
-      let depth = 1
-      let j = i + 2
-      while (j < sql.length && depth > 0) {
-        if (sql[j] === '*' && sql[j + 1] === '/') {
-          depth--
-          j += 2
-        } else if (rules.nestedComments && sql[j] === '/' && sql[j + 1] === '*') {
-          depth++
-          j += 2
-        } else {
-          j++
-        }
-      }
-      if (depth > 0) complete = false
-      i = j
-      out += ' '
-      continue
-    }
-    if (rules.tripleQuotes && (ch === "'" || ch === '"') && next === ch && sql[i + 2] === ch) {
-      const close = ch.repeat(3)
-      let j = i + 3
-      while (j < sql.length && !sql.startsWith(close, j)) j += sql[j] === '\\' ? 2 : 1
-      if (j >= sql.length) complete = false
-      i = j + 3
-      out += ' '
-      continue
-    }
-    const quoted = ch === "'" || ch === '"' || (rules.backticks && ch === '`')
-    if (quoted) {
-      const escapeString = rules.escapeStringPrefix && ch === "'" && /[eE]/.test(prev) && !/[\w$]/.test(sql[i - 2] ?? '')
-      const backslashes = ch !== '`' && (rules.backslashEscapes || escapeString)
-      let j = i + 1
-      let closed = false
-      while (j < sql.length) {
-        if (backslashes && sql[j] === '\\') {
-          j += 2
-          continue
-        }
-        if (sql[j] === ch) {
-          if (sql[j + 1] === ch) {
-            j += 2
-            continue
-          }
-          closed = true
-          break
-        }
-        j++
-      }
-      if (!closed) complete = false
-      i = j + 1
-      out += ' '
-      continue
-    }
-    if (rules.dollarQuotes && ch === '$' && !/[\w$]/.test(prev)) {
-      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))
-      if (tag) {
-        const end = sql.indexOf(tag[0], i + tag[0].length)
-        if (end === -1) complete = false
-        i = end === -1 ? sql.length : end + tag[0].length
-        out += ' '
-        continue
-      }
-    }
-    out += ch
-    i++
-  }
-  return { text: out, complete, executableComment }
-}
-
-export function stripSqlLiterals(sql: string, dialect: IdentifierDialect = 'generic'): string {
-  return scanSql(sql, dialect).text
-}
-
-const DML_KEYWORDS: Record<string, WriteCategory[]> = {
-  insert: ['create'],
-  update: ['update'],
-  delete: ['delete'],
-  merge: ['create', 'update', 'delete'],
-}
-
-const DATA_TYPES: Record<string, WriteCategory[]> = {
-  INSERT: ['create'],
-  UPDATE: ['update'],
-  DELETE: ['delete'],
-  TRUNCATE: ['delete'],
-  MERGE: ['create', 'update', 'delete'],
-  SELECT_INTO: ['schema'],
-}
-
-function keywordCategories(text: string): WriteCategory[] {
-  const found = new Set<WriteCategory>()
-  for (const match of text.matchAll(/\b(insert|update|delete|merge)\b/gi)) {
-    for (const c of DML_KEYWORDS[match[1].toLowerCase()]) found.add(c)
-  }
-  return Array.from(found)
-}
-
-function isUpsert(text: string): boolean {
-  return /\bon\s+conflict\b[\s\S]*\bdo\s+update\b/i.test(text) || /\bon\s+duplicate\s+key\s+update\b/i.test(text)
-}
+type Node = Record<string, unknown>
 
 interface StatementResult {
   categories: WriteCategory[]
   reason?: string
 }
 
-function categorizeStatement(statement: IdentifyResult, dialect: IdentifierDialect): StatementResult {
-  const type = statement.type ?? 'UNKNOWN'
-  const executionType = statement.executionType?.toUpperCase()
-  const text = stripSqlLiterals(statement.text ?? '', dialect).trim()
+const isNode = (value: unknown): value is Node => !!value && typeof value === 'object' && !Array.isArray(value)
 
-  if (/\bset_config"?\s*\(/i.test(statement.text ?? '')) {
-    return { categories: ['other'], reason: 'set_config changes session settings' }
+const DML_NODES = ['Insert', 'Update', 'Delete', 'Merge']
+
+const SCHEMA_STATEMENTS = new Set(['RenameTable', 'Comment', 'Drop'])
+
+const SAFE_TABLE_HINTS = new Set(['nolock', 'readuncommitted', 'readcommitted', 'readpast', 'noexpand', 'forceseek', 'forcescan', 'index'])
+
+function statementName(type: string): string {
+  return type.replace(/([a-z])([A-Z])/g, '$1 $2').toUpperCase()
+}
+
+function insertResult(node: Node): StatementResult {
+  const on = isNode(node.on) ? node.on : null
+  const conflict = on && isNode(on.OnConflict) ? on.OnConflict : null
+  if (node.replace_into || node.or === 'Replace') return { categories: ['create', 'update'], reason: 'REPLACE statement' }
+  if ((conflict && isNode(conflict.action) && 'DoUpdate' in conflict.action) || (on && 'DuplicateKeyUpdate' in on)) {
+    return { categories: ['create', 'update'], reason: 'upsert' }
   }
+  return { categories: ['create'], reason: 'INSERT statement' }
+}
 
-  if (/\binto\s+(outfile|dumpfile)\b/i.test(text)) {
-    return { categories: ['other'], reason: 'SELECT INTO a file' }
+function dmlResult(type: string, node: Node): StatementResult {
+  switch (type) {
+    case 'Insert':
+      return insertResult(node)
+    case 'Update':
+      return { categories: ['update'], reason: 'UPDATE statement' }
+    case 'Delete':
+      return { categories: ['delete'], reason: 'DELETE statement' }
+    default:
+      return { categories: ['create', 'update', 'delete'], reason: 'MERGE statement' }
   }
+}
 
-  if (READ_EXECUTION_TYPES.includes(executionType)) {
-    if (/^explain\b/i.test(text) && /\banaly[sz]e\b/i.test(text)) {
-      const inner = keywordCategories(text.replace(/^explain\b/i, ''))
-      if (inner.length) return { categories: inner, reason: 'EXPLAIN ANALYZE executes the statement' }
+function identifierName(part: unknown): string | null {
+  const ident = isNode(part) && isNode(part.Identifier) ? part.Identifier : part
+  if (!isNode(ident) || typeof ident.value !== 'string') return null
+  return ident.quote_style ? ident.value : ident.value.toLowerCase()
+}
+
+function functionName(name: unknown): string | null {
+  if (!Array.isArray(name) || !name.length) return null
+  const parts = name.map(identifierName)
+  if (parts.some((p) => p === null)) return null
+  const fn = parts[parts.length - 1]
+  const qualifiers = parts.slice(0, -1)
+  if (qualifiers.some((q) => !SYSTEM_SCHEMAS.has(q))) return parts.join('.')
+  return fn
+}
+
+interface Findings {
+  writes: StatementResult[]
+  functions: Set<string>
+  selectInto: boolean
+  locks: boolean
+  assignments: boolean
+}
+
+function hintName(hint: unknown): string | null {
+  if (!isNode(hint)) return null
+  if (isNode(hint.Identifier)) return identifierName(hint)
+  if (isNode(hint.Function)) return functionName(hint.Function.name)
+  return null
+}
+
+function inspect(root: Node): Findings {
+  const findings: Findings = { writes: [], functions: new Set(), selectInto: false, locks: false, assignments: false }
+  const visit = (value: unknown) => {
+    if (Array.isArray(value)) {
+      value.forEach(visit)
+      return
     }
-    if (/^with\b/i.test(text) && /\(\s*(insert|update|delete|merge)\b/i.test(text)) {
-      return { categories: keywordCategories(text), reason: 'data-modifying CTE' }
+    if (!isNode(value)) return
+    for (const [key, child] of Object.entries(value)) {
+      if (DML_NODES.includes(key) && isNode(child)) {
+        findings.writes.push(dmlResult(key, child))
+      } else if (key === 'Function' && isNode(child)) {
+        findings.functions.add(functionName(child.name) ?? '?')
+      } else if (key === 'Table' && isNode(child) && child.args) {
+        findings.functions.add(functionName(child.name) ?? '?')
+      } else if (key === 'Select' && isNode(child) && child.into) {
+        findings.selectInto = true
+      } else if (key === 'locks' && Array.isArray(child) && child.length) {
+        findings.locks = true
+      } else if (key === 'with_hints' && Array.isArray(child)) {
+        if (child.some((hint) => !SAFE_TABLE_HINTS.has(hintName(hint)))) findings.locks = true
+        continue
+      } else if (key === 'op' && child === 'Assignment') {
+        findings.assignments = true
+      }
+      visit(child)
     }
-    return { categories: [] }
   }
+  visit(root)
+  return findings
+}
 
-  if (type === 'INSERT') {
-    return { categories: isUpsert(text) ? ['create', 'update'] : ['create'], reason: isUpsert(text) ? 'upsert' : 'INSERT statement' }
+function executedResult(type: string, node: Node): StatementResult {
+  const findings = inspect(node)
+  const categories = new Set<WriteCategory>()
+  const reasons: string[] = []
+  const add = (result: StatementResult) => {
+    result.categories.forEach((c) => categories.add(c))
+    if (result.reason) reasons.push(result.reason)
   }
-  if (DATA_TYPES[type]) {
-    return { categories: DATA_TYPES[type], reason: `${type.replace('_', ' ')} statement` }
+  if (DML_NODES.includes(type)) add(dmlResult(type, node))
+  if (type === 'Query' && findings.writes.length) reasons.push('data-modifying CTE')
+  findings.writes.forEach((w) => add({ categories: w.categories }))
+  if (findings.selectInto) add({ categories: ['schema'], reason: 'SELECT INTO' })
+  if (findings.locks) add({ categories: ['other'], reason: 'row locks' })
+  if (findings.assignments) add({ categories: ['other'], reason: 'variable assignment' })
+  const unknown = Array.from(findings.functions).filter((f) => !SAFE_FUNCTIONS.has(f))
+  if (unknown.length) add({ categories: ['other'], reason: `calls ${unknown.map((f) => `${f}()`).join(', ')}, which may write` })
+  return { categories: Array.from(categories), reason: Array.from(new Set(reasons)).join(', ') || undefined }
+}
+
+function categorizeStatement(statement: unknown): StatementResult {
+  if (!isNode(statement)) return { categories: ['other'], reason: 'unrecognised statement' }
+  const [type] = Object.keys(statement)
+  const node = isNode(statement[type]) ? statement[type] as Node : {}
+
+  if (type.startsWith('Show') || type === 'ExplainTable') return { categories: [] }
+  if (type === 'Explain') {
+    const options = Array.isArray(node.options) ? node.options : []
+    const analyze = node.analyze || options.some((o) => isNode(o) && /^analy[sz]e$/.test(identifierName(o.name) ?? ''))
+    if (!analyze) return { categories: [] }
+    const inner = categorizeStatement(node.statement)
+    return inner.categories.length ? { categories: inner.categories, reason: `EXPLAIN ANALYZE executes the statement (${inner.reason})` } : inner
   }
-  if (/^(CREATE|ALTER|DROP)_/.test(type)) {
-    return { categories: ['schema'], reason: `${type.replace('_', ' ')} statement` }
+  if (type === 'Query' || DML_NODES.includes(type)) return executedResult(type, node)
+  if (type === 'Truncate') return { categories: ['delete'], reason: 'TRUNCATE statement' }
+  if (/^(Create|Alter|Drop)/.test(type) || SCHEMA_STATEMENTS.has(type)) {
+    return { categories: ['schema'], reason: `${statementName(type)} statement` }
   }
-  if (type === 'UNKNOWN' && /^replace\s+into\b/i.test(text)) {
-    return { categories: ['create', 'update'], reason: 'REPLACE statement' }
-  }
-  if (type === 'UNKNOWN' && /^(rename|comment\s+on)\b/i.test(text)) {
-    return { categories: ['schema'], reason: 'schema statement' }
-  }
-  return { categories: ['other'], reason: `${type.replace('_', ' ')} statement` }
+  return { categories: ['other'], reason: `${statementName(type)} statement` }
 }
 
 function result(categories: Set<WriteCategory>, statements: number, reason: string): Classification {
@@ -266,32 +191,37 @@ function result(categories: Set<WriteCategory>, statements: number, reason: stri
   return { kind: list.length ? 'write' : 'read', categories: list, statements, reason }
 }
 
-export function classifySql(sql: string, dialect: IdentifierDialect): Classification {
+interface ParsedComment {
+  content?: string
+}
+
+export function classifySql(sql: string, dialect: ParserDialect): Classification {
   if (!sql || !sql.trim()) {
     return result(new Set(['other']), 0, 'empty query')
   }
-  const { queries, error } = safelyIdentify(sql, { dialect })
-  if (error) {
-    return result(new Set(['other']), queries.length, 'query could not be parsed')
+  let statements: unknown[]
+  let comments: ParsedComment[]
+  try {
+    const parsed = parseWithComments(sql, dialect) as unknown as { statements: unknown[], comments: ParsedComment[] }
+    statements = parsed.statements ?? []
+    comments = parsed.comments ?? []
+  } catch {
+    return result(new Set(['other']), 0, 'query could not be parsed')
   }
-  if (!queries.length) {
+  if (!statements.length) {
     return result(new Set(['other']), 0, 'no statements found')
   }
-  const scan = scanSql(sql, dialect)
-  if (!scan.complete) {
-    return result(new Set(['other']), queries.length, 'unterminated string or comment')
-  }
-  if (scan.executableComment) {
-    return result(new Set(['other']), queries.length, 'executable comment')
+  if (dialect === 'mysql' && comments.some((c) => /^M?!/.test(c.content ?? ''))) {
+    return result(new Set(['other']), statements.length, 'executable comment')
   }
   const categories = new Set<WriteCategory>()
   const reasons: string[] = []
-  for (const statement of queries) {
-    const statementResult = categorizeStatement(statement, dialect)
+  for (const statement of statements) {
+    const statementResult = categorizeStatement(statement)
     statementResult.categories.forEach((c) => categories.add(c))
     if (statementResult.categories.length && statementResult.reason) reasons.push(statementResult.reason)
   }
-  return result(categories, queries.length, reasons.length ? Array.from(new Set(reasons)).join(', ') : 'read-only statements')
+  return result(categories, statements.length, reasons.length ? Array.from(new Set(reasons)).join(', ') : 'read-only statements')
 }
 
 const REDIS_DELETE_COMMANDS = new Set([
@@ -333,13 +263,14 @@ export function classifyRedis(commands: string, checkLine?: RedisLineCheck): Cla
   return result(categories, lines.length, reasons.length ? Array.from(new Set(reasons)).join(', ') : 'read-only commands')
 }
 
-export function classifyQuery(
+export async function classifyQuery(
   text: string,
   connectionType: ConnectionType,
   options: { redisCommandAccess?: RedisLineCheck } = {}
-): Classification {
+): Promise<Classification> {
   if (connectionType === 'redis') {
     return classifyRedis(text, options.redisCommandAccess)
   }
-  return classifySql(text, identifierDialectFor(connectionType))
+  await initParser()
+  return classifySql(text, parserDialectFor(connectionType))
 }

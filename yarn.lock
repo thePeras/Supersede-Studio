@@ -2425,6 +2425,11 @@
     protobufjs "^7.5.3"
     yargs "^17.7.2"
 
+"@guanmingchiu/sqlparser-ts@0.63.0":
+  version "0.63.0"
+  resolved "https://registry.yarnpkg.com/@guanmingchiu/sqlparser-ts/-/sqlparser-ts-0.63.0.tgz#34a50b1906b2530e00c0b878cb6940bb617cfc54"
+  integrity sha512-uAIGbSpwjbwiO7qek7bWn6lUTZRstn72jHwt74V8ilfeE9KRVg7+sPf0qWfYRahnqEtIBj2hecFmvdvyyvHbQQ==
+
 "@hono/node-server@^1.19.9 || ^2.0.5":
   version "2.1.1"
   resolved "https://registry.yarnpkg.com/@hono/node-server/-/node-server-2.1.1.tgz#9cfa8649e9ecbcd48edf505b103002402ea51e70"
